@@ -1,0 +1,166 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: AWS Cloud Log Analyzer - full pipeline (S3, DynamoDB, SQS, SNS, Step Functions)
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address to receive alert notifications
+    Default: "sanjunj199@gmail.com"
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 512
+    Runtime: java17
+  Api:
+    Cors:
+      AllowMethods: "'GET,POST,OPTIONS'"
+      AllowHeaders: "'Content-Type'"
+      AllowOrigin: "'*'"
+
+Resources:
+
+  # ---------- S3: stores raw uploaded logs + parsed JSON output ----------
+  LogStorageBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "aws-cloud-log-analyzer-${AWS::AccountId}"
+
+  # ---------- DynamoDB: file summary records, used by Results + History pages ----------
+  FileSummaryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: LogAnalyzerFileSummary
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: file_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: file_id
+          KeyType: HASH
+
+  # ---------- DynamoDB: alert dedupe table, prevents repeated alert emails ----------
+  AlertDedupeTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: LogAnalyzerAlertDedupe
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: service_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: service_key
+          KeyType: HASH
+
+  # ---------- SQS: decoupled audit/event queue (non-blocking record of each processed file) ----------
+  AuditQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: log-analyzer-audit-queue
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AuditDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  AuditDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: log-analyzer-audit-dlq
+
+  # ---------- SNS: alert email topic ----------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: log-analyzer-alerts
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ---------- Lambda: main parser, called synchronously via API Gateway ----------
+  ParserFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: aws-cloud-log-analyzer-parser
+      Handler: com.awscloudloganalyzer.StreamLambdaHandler::handleRequest
+      CodeUri: .
+      Environment:
+        Variables:
+          LOG_BUCKET_NAME: !Ref LogStorageBucket
+          SUMMARY_TABLE_NAME: !Ref FileSummaryTable
+          AUDIT_QUEUE_URL: !Ref AuditQueue
+          ALERT_STATE_MACHINE_ARN: !Ref AlertStateMachine
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref LogStorageBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FileSummaryTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt AuditQueue.QueueName
+        - StepFunctionsExecutionPolicy:
+            StateMachineName: !GetAtt AlertStateMachine.Name
+      Events:
+        ProcessApi:
+          Type: Api
+          Properties:
+            Path: /process
+            Method: post
+        HistoryApi:
+          Type: Api
+          Properties:
+            Path: /history
+            Method: get
+        ResultsApi:
+          Type: Api
+          Properties:
+            Path: /results/{fileId}
+            Method: get
+
+  # ---------- Lambda: invoked by Step Functions to check dedupe + send SNS alert ----------
+  AlertCheckerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: aws-cloud-log-analyzer-alert-checker
+      Handler: com.awscloudloganalyzer.AlertCheckerHandler::handleRequest
+      CodeUri: .
+      Environment:
+        Variables:
+          ALERT_DEDUPE_TABLE_NAME: !Ref AlertDedupeTable
+          ALERT_TOPIC_ARN: !Ref AlertTopic
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlertDedupeTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+
+  # ---------- Step Functions: orchestrates the threshold check -> alert-checker -> done flow ----------
+  AlertStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: log-analyzer-alert-workflow
+      DefinitionUri: statemachine/alert_workflow.asl.json
+      DefinitionSubstitutions:
+        AlertCheckerFunctionArn: !GetAtt AlertCheckerFunction.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref AlertCheckerFunction
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL for the /process route
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/process"
+  LogBucketName:
+    Description: S3 bucket storing raw and parsed logs
+    Value: !Ref LogStorageBucket
+  FileSummaryTableName:
+    Description: DynamoDB table storing file summaries
+    Value: !Ref FileSummaryTable
+  AlertTopicArn:
+    Description: SNS topic ARN for alerts
+    Value: !Ref AlertTopic
+  AuditQueueUrl:
+    Description: SQS queue URL for audit events
+    Value: !Ref AuditQueue

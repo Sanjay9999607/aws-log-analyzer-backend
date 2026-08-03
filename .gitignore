@@ -1,0 +1,9 @@
+﻿target/
+.aws-sam/
+*.class
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,27 @@
+{
+  "Comment": "Checks if error/critical counts exceed threshold, then invokes the alert checker",
+  "StartAt": "ExceedsThreshold",
+  "States": {
+    "ExceedsThreshold": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Or": [
+            { "Variable": "$.errorCount", "NumericGreaterThanEquals": 2 },
+            { "Variable": "$.criticalCount", "NumericGreaterThanEquals": 1 }
+          ],
+          "Next": "CheckAndSendAlert"
+        }
+      ],
+      "Default": "NoAlertNeeded"
+    },
+    "CheckAndSendAlert": {
+      "Type": "Task",
+      "Resource": "${AlertCheckerFunctionArn}",
+      "End": true
+    },
+    "NoAlertNeeded": {
+      "Type": "Succeed"
+    }
+  }
+}
